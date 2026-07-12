@@ -245,6 +245,33 @@ typedef struct ScalarArrayOpExprHashTable
 #define SH_DEFINE
 #include "lib/simplehash.h"
 
+#define SAOP_ADAPTIVE_WARMUP_NR_OF_ROWS		900
+#define SAOP_ADAPTIVE_PROBE_NR_OF_ROWS		100
+#define SAOP_ADAPTIVE_MAX_ITEMS				1024
+#define SAOP_ADAPTIVE_SWITCH_RATIO			0.8
+#define SAOP_ADAPTIVE_RECHECK_NR_OF_ROWS	50000
+
+typedef enum SaopAdaptivePhase
+{
+	SAOP_PHASE_COUNTING,
+	SAOP_PHASE_MEASURING,
+	SAOP_PHASE_OFF,
+} SaopAdaptivePhase;
+
+typedef struct SaopAdaptiveState
+{
+	ScalarArrayOpExpr *saop;
+	int16		typlen;
+	bool		typbyval;
+	char		typalign;
+	bool		use_linear;
+	SaopAdaptivePhase phase;
+	uint32		rows_until_measuring;
+	uint32		nrows;
+	instr_time	elapsed;
+	double		hash_avg_time;
+} SaopAdaptiveState;
+
 /*
  * Prepare ExprState for interpreted execution.
  */
@@ -575,6 +602,7 @@ ExecInterpExpr(ExprState *state, ExprContext *econtext, bool *isnull)
 		&&CASE_EEOP_CONVERT_ROWTYPE,
 		&&CASE_EEOP_SCALARARRAYOP,
 		&&CASE_EEOP_HASHED_SCALARARRAYOP,
+		&&CASE_EEOP_HASHED_SCALARARRAYOP_ADAPTIVE,
 		&&CASE_EEOP_XMLEXPR,
 		&&CASE_EEOP_JSON_CONSTRUCTOR,
 		&&CASE_EEOP_IS_JSON,
@@ -1770,6 +1798,13 @@ ExecInterpExpr(ExprState *state, ExprContext *econtext, bool *isnull)
 		{
 			/* too complex for an inline implementation */
 			ExecEvalHashedScalarArrayOp(state, op, econtext);
+
+			EEO_NEXT();
+		}
+
+		EEO_CASE(EEOP_HASHED_SCALARARRAYOP_ADAPTIVE)
+		{
+			ExecEvalHashedScalarArrayOpAdaptive(state, op, econtext);
 
 			EEO_NEXT();
 		}
@@ -4240,6 +4275,98 @@ saop_hash_element_match(struct saophash_hash *tb, Datum key1, Datum key2)
 	return DatumGetBool(result);
 }
 
+void
+ExecInitHashedScalarArrayOp(ExprEvalStep *op, ScalarArrayOpExpr *saop)
+{
+	SaopAdaptiveState *adaptive_state = palloc0_object(SaopAdaptiveState);
+	Const	   *arrayconst = lsecond_node(Const, saop->args);
+	ArrayType  *arr = DatumGetArrayTypeP(arrayconst->constvalue);
+	int			nitems = ArrayGetNItems(ARR_NDIM(arr), ARR_DIMS(arr));
+
+	adaptive_state->saop = saop;
+	get_typlenbyvalalign(ARR_ELEMTYPE(arr),
+						 &adaptive_state->typlen,
+						 &adaptive_state->typbyval,
+						 &adaptive_state->typalign);
+	adaptive_state->rows_until_measuring = SAOP_ADAPTIVE_WARMUP_NR_OF_ROWS;
+
+	if (saop->useOr &&
+		adaptive_state->typlen == -1 &&
+		nitems <= SAOP_ADAPTIVE_MAX_ITEMS)
+		op->opcode = EEOP_HASHED_SCALARARRAYOP_ADAPTIVE;
+
+	op->d.hashedscalararrayop.adaptive = adaptive_state;
+}
+
+static pg_noinline void
+saop_adaptive_update_phase(SaopAdaptiveState *adaptive_state,
+						   instr_time *starttime)
+{
+	instr_time	now;
+	uint32		nrows;
+	double		elapsed;
+	double		avg_time;
+
+	nrows = ++adaptive_state->nrows;
+
+	INSTR_TIME_SET_CURRENT_FAST(now);
+	INSTR_TIME_ACCUM_DIFF(adaptive_state->elapsed, now, *starttime);
+	elapsed = INSTR_TIME_GET_NANOSEC(adaptive_state->elapsed);
+	avg_time = elapsed / nrows;
+
+	if (!adaptive_state->use_linear)
+	{
+		if (nrows < SAOP_ADAPTIVE_PROBE_NR_OF_ROWS)
+			return;
+
+		adaptive_state->hash_avg_time = avg_time;
+		adaptive_state->use_linear = true;
+	}
+	else
+	{
+		if (nrows < SAOP_ADAPTIVE_PROBE_NR_OF_ROWS &&
+			elapsed < SAOP_ADAPTIVE_SWITCH_RATIO *
+			adaptive_state->hash_avg_time * SAOP_ADAPTIVE_PROBE_NR_OF_ROWS)
+			return;
+
+		adaptive_state->use_linear = avg_time <
+			SAOP_ADAPTIVE_SWITCH_RATIO * adaptive_state->hash_avg_time;
+
+		adaptive_state->phase = adaptive_state->use_linear
+			? SAOP_PHASE_COUNTING : SAOP_PHASE_OFF;
+		adaptive_state->rows_until_measuring =
+			SAOP_ADAPTIVE_RECHECK_NR_OF_ROWS;
+	}
+
+	adaptive_state->nrows = 0;
+	INSTR_TIME_SET_ZERO(adaptive_state->elapsed);
+}
+
+static pg_always_inline void
+saop_adaptive_process_row(ExprState *state, ExprEvalStep *op,
+						  SaopAdaptiveState *adaptive_state,
+						  instr_time *starttime)
+{
+	if (adaptive_state->phase == SAOP_PHASE_COUNTING)
+	{
+		if (++adaptive_state->nrows == adaptive_state->rows_until_measuring)
+		{
+			adaptive_state->phase = SAOP_PHASE_MEASURING;
+			adaptive_state->use_linear = false;
+			adaptive_state->nrows = 0;
+		}
+	}
+	else
+	{
+		saop_adaptive_update_phase(adaptive_state, starttime);
+
+		if (adaptive_state->phase == SAOP_PHASE_OFF)
+			op->opcode = (state->flags & EEO_FLAG_DIRECT_THREADED)
+				? EEO_OPCODE(EEOP_HASHED_SCALARARRAYOP)
+				: EEOP_HASHED_SCALARARRAYOP;
+	}
+}
+
 /*
  * Evaluate "scalar op ANY (const array)".
  *
@@ -4253,8 +4380,9 @@ saop_hash_element_match(struct saophash_hash *tb, Datum key1, Datum key2)
  *
  * The operator always yields boolean.
  */
-void
-ExecEvalHashedScalarArrayOp(ExprState *state, ExprEvalStep *op, ExprContext *econtext)
+static pg_always_inline void
+ExecEvalHashedScalarArrayOpInternal(ExprState *state, ExprEvalStep *op,
+									ExprContext *econtext)
 {
 	ScalarArrayOpExprHashTable *elements_tab = op->d.hashedscalararrayop.elements_tab;
 	FunctionCallInfo fcinfo = op->d.hashedscalararrayop.fcinfo_data;
@@ -4295,7 +4423,7 @@ ExecEvalHashedScalarArrayOp(ExprState *state, ExprEvalStep *op, ExprContext *eco
 		MemoryContext oldcontext;
 		ArrayType  *arr;
 
-		saop = op->d.hashedscalararrayop.saop;
+		saop = op->d.hashedscalararrayop.adaptive->saop;
 
 		arr = DatumGetArrayTypeP(*op->resvalue);
 		nitems = ArrayGetNItems(ARR_NDIM(arr), ARR_DIMS(arr));
@@ -4475,6 +4603,50 @@ ExecEvalHashedScalarArrayOp(ExprState *state, ExprEvalStep *op, ExprContext *eco
 
 	*op->resvalue = result;
 	*op->resnull = resultnull;
+}
+
+void
+ExecEvalHashedScalarArrayOp(ExprState *state, ExprEvalStep *op,
+							ExprContext *econtext)
+{
+	ExecEvalHashedScalarArrayOpInternal(state, op, econtext);
+}
+
+void
+ExecEvalHashedScalarArrayOpAdaptive(ExprState *state, ExprEvalStep *op,
+									ExprContext *econtext)
+{
+	SaopAdaptiveState *adaptive_state = op->d.hashedscalararrayop.adaptive;
+	FunctionCallInfo fcinfo = op->d.hashedscalararrayop.fcinfo_data;
+	instr_time	starttime;
+
+	if (adaptive_state->phase == SAOP_PHASE_OFF)
+	{
+		ExecEvalHashedScalarArrayOp(state, op, econtext);
+		return;
+	}
+
+	if (fcinfo->args[0].isnull && op->d.hashedscalararrayop.finfo->fn_strict)
+	{
+		*op->resnull = true;
+		return;
+	}
+
+	if (adaptive_state->phase == SAOP_PHASE_MEASURING)
+		INSTR_TIME_SET_CURRENT_FAST(starttime);
+
+	if (adaptive_state->use_linear)
+		ExecEvalArrayCompareInternal(fcinfo,
+									 DatumGetArrayTypeP(*op->resvalue),
+									 adaptive_state->typlen,
+									 adaptive_state->typbyval,
+									 adaptive_state->typalign,
+									 op->d.hashedscalararrayop.inclause,
+									 op->resvalue, op->resnull);
+	else
+		ExecEvalHashedScalarArrayOpInternal(state, op, econtext);
+
+	saop_adaptive_process_row(state, op, adaptive_state, &starttime);
 }
 
 /*
