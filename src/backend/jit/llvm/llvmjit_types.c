@@ -177,6 +177,7 @@ void	   *referenced_functions[] =
 	ExecEvalSQLValueFunction,
 	ExecEvalScalarArrayOp,
 	ExecEvalHashedScalarArrayOp,
+	ExecEvalHashedScalarArrayOpAdaptive,
 	ExecEvalSubPlan,
 	ExecEvalSysVar,
 	ExecEvalWholeRowVar,

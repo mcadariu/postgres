@@ -1346,7 +1346,7 @@ ExecInitExprRec(Expr *node, ExprState *state,
 					scratch.d.hashedscalararrayop.inclause = opexpr->useOr;
 					scratch.d.hashedscalararrayop.finfo = finfo;
 					scratch.d.hashedscalararrayop.fcinfo_data = fcinfo;
-					scratch.d.hashedscalararrayop.saop = opexpr;
+					ExecInitHashedScalarArrayOp(&scratch, opexpr);
 
 
 					ExprEvalPushStep(state, &scratch);
